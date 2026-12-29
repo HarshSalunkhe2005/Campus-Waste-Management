@@ -1,5 +1,7 @@
+import hmac
 import os
 import secrets
+import time
 import mysql.connector
 from flask import Flask, render_template, request, redirect, url_for, session, flash, g
 from datetime import datetime, timedelta
@@ -20,6 +22,56 @@ if os.getenv("FLASK_SECRET_KEY"):
 else:
     print("WARNING: FLASK_SECRET_KEY is not set. A temporary key is being used.")
     app.config["SECRET_KEY"] = secrets.token_hex(32)
+
+app.config.update(
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "0") == "1",  # set to 1 when served over HTTPS
+    MAX_CONTENT_LENGTH=1024 * 1024,
+)
+
+# -------------------------
+# Form protection (CSRF)
+# -------------------------
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+app.jinja_env.globals["csrf_token"] = csrf_token
+
+@app.before_request
+def check_csrf():
+    """Every form carries a secret from the user's own session, so other sites cannot submit it."""
+    if request.method == "POST":
+        expected = session.get("csrf", "")
+        sent = request.form.get("csrf_token", "")
+        if not expected or not hmac.compare_digest(expected.encode(), sent.encode()):
+            flash("Your session expired. Please try again.", "warning")
+            return redirect(url_for("login"))
+
+# -------------------------
+# Login throttling (per process, in memory)
+# -------------------------
+LOGIN_WINDOW = 15 * 60
+LOGIN_MAX_FAILURES = 8
+_failures = {}
+
+def login_blocked(key):
+    now = time.monotonic()
+    recent = [t for t in _failures.get(key, []) if now - t < LOGIN_WINDOW]
+    if recent:
+        _failures[key] = recent
+    else:
+        _failures.pop(key, None)
+    return len(recent) >= LOGIN_MAX_FAILURES
+
+def positive_int(value):
+    """The value as a whole number above zero, or None."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 # -------------------------
 # DB Config & Management
@@ -114,12 +166,18 @@ def index():
 def login():
     if request.method == "POST":
         username, password = request.form["username"], request.form["password"]
+        throttle_key = (username.strip().lower()[:50], request.remote_addr)
+        if login_blocked(throttle_key):
+            flash("Too many failed attempts. Try again in a few minutes.", "danger")
+            return render_template("login.html"), 429
         conn = get_db()
         cursor = conn.cursor(dictionary=True)
         cursor.execute("SELECT u.user_id, u.username, u.password, u.ref_id, r.role_name FROM users u JOIN roles r ON u.role_id = r.role_id WHERE u.username = %s", (username,))
         user = cursor.fetchone()
         
         if user and verify_password(user, password):
+            _failures.pop(throttle_key, None)
+            session.clear()  # start a fresh session, so nothing set before login carries over
             session.update(user_id=user["user_id"], username=user["username"], role=user["role_name"], ref_id=user["ref_id"])
             cursor.execute("INSERT INTO login_activity (user_id, ip_address) VALUES (%s,%s)", (user["user_id"], request.remote_addr))
             cursor.close()
@@ -133,6 +191,9 @@ def login():
             if user["role_name"].lower() == "ngo": 
                 return redirect(url_for("ngo_dashboard"))
         else:
+            if len(_failures) > 10_000:
+                _failures.clear()
+            _failures.setdefault(throttle_key, []).append(time.monotonic())
             flash("Invalid username or password.", "danger")
             cursor.close()
             
@@ -152,6 +213,9 @@ def register():
 
         if role_name not in allowed_registration_roles:
             flash("Invalid role selected.", "danger")
+            return redirect(url_for('register'))
+        if not is_strong_password(password):
+            flash("Password must be at least 8 characters and include uppercase, lowercase, number, and special character.", "danger")
             return redirect(url_for('register'))
         
         ref_id = 0
@@ -480,14 +544,14 @@ def edit_food(food_id):
     if request.method == 'POST':
         item_name, category, quantity, unit, expiry_time, notes = request.form['item_name'], request.form['category'], request.form['quantity'], request.form['unit'], request.form['expiry_time'], request.form.get('notes')
         update_cursor = conn.cursor()
-        update_cursor.execute("UPDATE food SET item_name=%s, category=%s, quantity=%s, unit=%s, expiry_time=%s, notes=%s WHERE food_id=%s",
-                              (item_name, category, quantity, unit, expiry_time, notes, food_id))
+        update_cursor.execute("UPDATE food SET item_name=%s, category=%s, quantity=%s, unit=%s, expiry_time=%s, notes=%s WHERE food_id=%s AND canteen_id=%s",
+                              (item_name, category, quantity, unit, expiry_time, notes, food_id, session['ref_id']))
         write_audit(conn, f"Edited food '{item_name}'", "food", food_id, session.get("user_id"))
         flash(f"'{item_name}' updated successfully!", "success")
         return redirect(url_for('canteen_food_list'))
     return render_template("canteen/edit_food.html", user=session, food=food)
 
-@app.route("/canteen/delete_food/<int:food_id>")
+@app.route("/canteen/delete_food/<int:food_id>", methods=["POST"])
 @canteen_required
 def delete_food(food_id):
     conn = get_db()
@@ -574,8 +638,8 @@ def file_waste_report():
         cursor = conn.cursor(dictionary=True)
         food_id, reason, quantity_wasted, reported_by = request.form.get('food_id'), request.form.get('reason'), request.form.get('quantity_wasted'), session['user_id']
         
-        # 1. Fetch current quantity
-        cursor.execute("SELECT quantity FROM food WHERE food_id = %s", (food_id,))
+        # 1. Fetch current quantity, only for this canteen's own food
+        cursor.execute("SELECT quantity FROM food WHERE food_id = %s AND canteen_id = %s", (food_id, session['ref_id']))
         food = cursor.fetchone()
         
         if not food:
@@ -583,9 +647,11 @@ def file_waste_report():
             return redirect(url_for('canteen_dashboard'))
 
         current_quantity = food['quantity']
-        wasted = int(quantity_wasted)
+        wasted = positive_int(quantity_wasted)
         
-        if wasted > current_quantity:
+        if wasted is None:
+            flash("Enter how much was wasted, as a number above zero.", "danger")
+        elif wasted > current_quantity:
             flash("Cannot report more waste than available quantity.", "danger")
         else:
             new_quantity = current_quantity - wasted
@@ -673,8 +739,13 @@ def request_pickup():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("SELECT 1 FROM donation_request WHERE food_id = %s AND ngo_id = %s", (food_id, ngo_id))
-    if cursor.fetchone():
+    already_requested = cursor.fetchone()
+    cursor.execute("SELECT 1 FROM food WHERE food_id = %s AND status = 'available' AND quantity > 0", (food_id,))
+    is_available = cursor.fetchone()
+    if already_requested:
         flash("You have already requested this item.", "error")
+    elif not is_available:
+        flash("This item is no longer available.", "error")
     else:
         cursor.execute("INSERT INTO donation_request (food_id, ngo_id) VALUES (%s, %s)", (food_id, ngo_id))
         new_request_id = cursor.lastrowid
@@ -725,12 +796,14 @@ def ngo_record_beneficiaries():
         location = request.form.get('location')
         if not donation_request_id:
             flash("Please select a completed donation to report on.", "error")
+        elif positive_int(people_served) is None:
+            flash("Enter how many people were served, as a number above zero.", "error")
         else:
             cursor.execute("""
                 SELECT f.food_id, f.quantity, f.canteen_id 
                 FROM food f JOIN donation_request dr ON f.food_id = dr.food_id
-                WHERE dr.request_id = %s
-            """, (donation_request_id,))
+                WHERE dr.request_id = %s AND dr.ngo_id = %s AND dr.status = 'approved'
+            """, (donation_request_id, ngo_id))
             food_info = cursor.fetchone()
             if food_info:
                 food_id = food_info['food_id']

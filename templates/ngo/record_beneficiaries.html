@@ -7,6 +7,7 @@
         <p style="text-align: center; margin-top: -20px; margin-bottom: 30px; color: #6c757d;">Log how many people were served by a completed donation.</p>
         
         <form method="POST" action="{{ url_for('ngo_record_beneficiaries') }}" class="card-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">
                 <label for="donation_id" class="form-label">Select Completed Donation</label>
                 <select class="form-select" id="donation_id" name="donation_id" required>

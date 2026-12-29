@@ -6,6 +6,7 @@
         <h2><i class="bi bi-pencil-square"></i> Edit '{{ food.item_name }}'</h2>
         
         <form method="POST" action="{{ url_for('edit_food', food_id=food.food_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">
                 <label for="item_name" class="form-label">Item Name</label>
                 <input type="text" class="form-control" id="item_name" name="item_name" value="{{ food.item_name }}" required>

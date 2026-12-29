@@ -24,6 +24,7 @@
                 </thead>
                 <tbody>
                     <form method="POST" id="manageUsersForm">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         {% for u in users %}
                         <tr>
                             <td>{{ u.user_id }}</td>

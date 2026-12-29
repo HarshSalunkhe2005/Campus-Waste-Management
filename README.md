@@ -66,6 +66,7 @@ Set environment variables before starting the app.
 | `DB_USER` | No | `root` | MySQL username |
 | `DB_PASS` | No | empty | MySQL password |
 | `DB_NAME` | No | `campus_food_waste` | Database name |
+| `COOKIE_SECURE` | No | `0` | Set `1` when the site is served over HTTPS |
 | `FLASK_DEBUG` | No | `0` | Set `1` only for local development |
 | `PORT` | No | `5000` | Flask app port |
 
